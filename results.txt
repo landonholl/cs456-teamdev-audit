@@ -1,0 +1,189 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.14.2, pytest-9.2.0, pluggy-1.7.0 -- D:\CS\cs456\planet-express-audit\.venv\Scripts\python.exe
+rootdir: D:\CS\cs456\planet-express-audit
+configfile: pytest.ini
+testpaths: tests
+collecting ... collected 27 items
+
+tests/test_access_breakers.py::test_a1_idor_account_and_transfer_tampering PASSED [  3%]
+tests/test_access_breakers.py::test_a2_vertical_escalation_attempts PASSED [  7%]
+tests/test_access_breakers.py::test_a3_sql_injection PASSED              [ 11%]
+tests/test_access_breakers.py::test_a4_xss_in_every_input PASSED         [ 14%]
+tests/test_access_breakers.py::test_a5_one_attacker_locks_everyone_out FAILED [ 18%]
+tests/test_access_breakers.py::test_a6_audit_log_can_be_flooded_to_hide_an_attack FAILED [ 22%]
+tests/test_requirements.py::test_sr1_passwords_stored_as_argon2id PASSED [ 25%]
+tests/test_requirements.py::test_sr2_sixth_attempt_from_same_ip_gets_429 PASSED [ 29%]
+tests/test_requirements.py::test_sr3_pre_login_session_rejected_after_login PASSED [ 33%]
+tests/test_requirements.py::test_sr3_logged_out_session_rejected PASSED  [ 37%]
+tests/test_requirements.py::test_sr3_idle_session_rejected PASSED        [ 40%]
+tests/test_requirements.py::test_sr3_absolute_lifetime_rejected PASSED   [ 44%]
+tests/test_requirements.py::test_sr3_revoked_and_disabled_sessions_rejected PASSED [ 48%]
+tests/test_requirements.py::test_sr4_protected_routes_require_authentication PASSED [ 51%]
+tests/test_requirements.py::test_sr5_standard_user_denied_admin_routes PASSED [ 55%]
+tests/test_requirements.py::test_sr6_cannot_view_other_users_accounts PASSED [ 59%]
+tests/test_requirements.py::test_sr6_cannot_transfer_with_other_users_accounts PASSED [ 62%]
+tests/test_requirements.py::test_sr7_post_without_valid_csrf_token_rejected PASSED [ 66%]
+tests/test_requirements.py::test_sr8_plain_http_gets_400 FAILED          [ 70%]
+tests/test_session_breakers.py::test_b1_session_fixation_planted_cookie PASSED [ 74%]
+tests/test_session_breakers.py::test_b2_stolen_cookie_after_logout_and_timeout PASSED [ 77%]
+tests/test_session_breakers.py::test_b3_logout_leaves_other_sessions_alive FAILED [ 81%]
+tests/test_session_breakers.py::test_b4_cookie_flags_and_no_token_in_urls PASSED [ 85%]
+tests/test_session_breakers.py::test_b5_cross_site_request_forgery PASSED [ 88%]
+tests/test_session_breakers.py::test_b6_session_ids_are_unpredictable PASSED [ 92%]
+tests/test_session_breakers.py::test_b7_anonymous_sessions_are_unbounded FAILED [ 96%]
+tests/test_session_breakers.py::test_b8_no_hsts_header FAILED            [100%]
+
+================================== FAILURES ===================================
+___________________ test_a5_one_attacker_locks_everyone_out ___________________
+
+rec = <audit_lib.Recorder object at 0x000002D9232F0E90>
+
+    def test_a5_one_attacker_locks_everyone_out(rec):
+        """A5 Lockout denial of service. The limiter counts failures per client IP, not per account.
+        An attacker who shares the victims' IP (same NAT, office, campus Wi-Fi, or every client when
+        the app runs in Docker, where all requests arrive from the Docker gateway) makes 5 bad
+        guesses at a username that does not even exist; the admin and user2 then cannot sign in
+        with their correct passwords for 5 minutes. Repeating every 5 minutes keeps everyone out."""
+        attacker = rec.client("attacker")
+        attacker.start_anonymous()
+        for i in range(5):
+            attacker.login("nobody", f"guess{i}")
+        results = {}
+        for name in ("admin", "user2"):
+            victim = rec.client(f"{name} (correct password)")
+            results[name] = victim.login(name).status_code
+            rec.note(f"{name} with the correct password -> {results[name]}")
+        buckets = target_sql("SELECT DISTINCT bucket FROM login_failures")
+        rec.note(f"Distinct limiter buckets in the database: {len(buckets)} "
+                 "(under Docker every client arrives from the gateway, 172.19.0.1 here)")
+        for name, status in results.items():
+>           assert status == 303, f"{name} was locked out by someone else's failures"
+E           AssertionError: admin was locked out by someone else's failures
+E           assert 429 == 303
+
+tests\test_access_breakers.py:148: AssertionError
+_____________ test_a6_audit_log_can_be_flooded_to_hide_an_attack ______________
+
+rec = <audit_lib.Recorder object at 0x000002D9232B29F0>
+
+    def test_a6_audit_log_can_be_flooded_to_hide_an_attack(rec):
+        """A6 Hiding an attack from the admin. The audit page shows only the newest 200 events, and
+        any anonymous request writes events (no rate limit). The attacker makes 4 password guesses,
+        then sends 200 junk POSTs. The admin's audit page no longer shows any failed login, and the
+        events that remain never record which username was targeted or from where."""
+        attacker = rec.client("attacker")
+        attacker.start_anonymous()
+        for i in range(4):
+            attacker.login("admin", f"guess{i}")
+        noise = rec.client("attacker noise")
+        noise.recorder = None
+        for _ in range(200):
+            noise.request("POST", "/transfer")  # no session, no token: logged as csrf_rejected
+        admin = rec.client("admin")
+        admin.login("admin")
+        page = admin.get("/admin/audit").text
+        shown = page.count("login_failed")
+        stored = target_sql("SELECT details FROM audit_events WHERE event='login_failed' ORDER BY id DESC LIMIT 4")
+        rec.note(f"login_failed rows visible on the admin audit page: {shown}; "
+                 f"in the database: {len(stored)}; their details fields: {[r['details'] for r in stored]}")
+>       assert shown >= 4, "the attacker's password guesses were pushed off the admin's audit page"
+E       AssertionError: the attacker's password guesses were pushed off the admin's audit page
+E       assert 0 >= 4
+
+tests\test_access_breakers.py:171: AssertionError
+________________________ test_sr8_plain_http_gets_400 _________________________
+
+rec = <audit_lib.Recorder object at 0x000002D9231F1FF0>
+
+    def test_sr8_plain_http_gets_400(rec):
+        """SR-8: a request sent over plain HTTP is rejected with HTTP 400.
+        Sent as raw bytes to the HTTPS port, the way a browser would for http://localhost:8443."""
+        u = urlparse(BASE_URL)
+        host, port = u.hostname, u.port or 443
+        with socket.create_connection((host, port), timeout=10) as s:
+            s.sendall(f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+            reply = b""
+            try:
+                while chunk := s.recv(4096):
+                    reply += chunk
+            except (ConnectionResetError, ssl.SSLError, socket.timeout):
+                pass
+        first = reply.split(b"\r\n", 1)[0].decode(errors="replace")
+        rec.note(f"Raw plaintext request to {host}:{port}; server replied with {len(reply)} bytes: {first or '(empty, connection closed)'}")
+>       assert first.startswith("HTTP/1.1 400"), "plaintext was dropped without an HTTP 400 response"
+E       AssertionError: plaintext was dropped without an HTTP 400 response
+E       assert False
+E        +  where False = <built-in method startswith of str object at 0x00007FFD4346C790>('HTTP/1.1 400')
+E        +    where <built-in method startswith of str object at 0x00007FFD4346C790> = ''.startswith
+
+tests\test_requirements.py:203: AssertionError
+_________________ test_b3_logout_leaves_other_sessions_alive __________________
+
+rec = <audit_lib.Recorder object at 0x000002D92198E450>
+
+    def test_b3_logout_leaves_other_sessions_alive(rec):
+        """B3 Other sessions survive sign-out. Someone who signed in as the victim from another
+        device (phished password) keeps full access after the victim signs out, and the victim
+        has no way to end it: there is no "sign out everywhere" or password change for users,
+        only the admin can revoke."""
+        intruder = rec.client("intruder device")
+        intruder.login("user1")
+        victim = rec.client("victim laptop")
+        victim.login("user1")
+        victim.logout()
+        rec.note("Victim signed out on their laptop. Intruder's session:")
+        r = intruder.get("/dashboard")
+        live = target_sql("SELECT COUNT(*) AS n FROM sessions WHERE user_id=1")[0]["n"]
+        rec.note(f"Sessions still active for user1 after the victim signed out: {live}")
+>       assert r.status_code == 401, "another session for the same account survived sign-out"
+E       AssertionError: another session for the same account survived sign-out
+E       assert 200 == 401
+E        +  where 200 = <Response [200]>.status_code
+
+tests\test_session_breakers.py:68: AssertionError
+__________________ test_b7_anonymous_sessions_are_unbounded ___________________
+
+rec = <audit_lib.Recorder object at 0x000002D923199710>
+
+    def test_b7_anonymous_sessions_are_unbounded(rec):
+        """B7 Session-store flooding. Every cookieless GET /login creates a new server-side session
+        row, with no per-client cap. 300 requests create 300 rows that live for 15 minutes."""
+        before = target_sql("SELECT COUNT(*) AS n FROM sessions")[0]["n"]
+        start = time.time()
+        for i in range(300):
+            c = rec.client("bot")
+            c.recorder = None
+            c.start_anonymous()
+        after = target_sql("SELECT COUNT(*) AS n FROM sessions")[0]["n"]
+        rec.note(f"Sessions before: {before}, after 300 cookieless requests: {after} "
+                 f"({time.time() - start:.1f} s from one client)")
+        target_sql("DELETE FROM sessions WHERE user_id IS NULL")
+>       assert after - before < 300, "every anonymous request created a server-side session"
+E       AssertionError: every anonymous request created a server-side session
+E       assert (319 - 19) < 300
+
+tests\test_session_breakers.py:148: AssertionError
+___________________________ test_b8_no_hsts_header ____________________________
+
+rec = <audit_lib.Recorder object at 0x000002D9231760F0>
+
+    def test_b8_no_hsts_header(rec):
+        """B8 HTTPS downgrade. Their transport protection (QAS-4) rejects plain HTTP but never tells
+        the browser to always use HTTPS, so a network attacker can serve the first plain-HTTP
+        page (SSL stripping). Checks for Strict-Transport-Security."""
+        c = rec.client("browser")
+        r = c.get("/")
+        rec.note("Response headers: " + ", ".join(f"{k}" for k in r.headers))
+>       assert "Strict-Transport-Security" in r.headers
+E       assert 'Strict-Transport-Security' in {'Server': 'gunicorn', 'Date': 'Wed, 09 Dec 2026 00:20:19 GMT', 'Connection': 'keep-alive', 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': '1184', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer'}
+E        +  where {'Server': 'gunicorn', 'Date': 'Wed, 09 Dec 2026 00:20:19 GMT', 'Connection': 'keep-alive', 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': '1184', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'", 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer'} = <Response [200]>.headers
+
+tests\test_session_breakers.py:158: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_access_breakers.py::test_a5_one_attacker_locks_everyone_out
+FAILED tests/test_access_breakers.py::test_a6_audit_log_can_be_flooded_to_hide_an_attack
+FAILED tests/test_requirements.py::test_sr8_plain_http_gets_400 - AssertionEr...
+FAILED tests/test_session_breakers.py::test_b3_logout_leaves_other_sessions_alive
+FAILED tests/test_session_breakers.py::test_b7_anonymous_sessions_are_unbounded
+FAILED tests/test_session_breakers.py::test_b8_no_hsts_header - assert 'Stric...
+================== 6 failed, 21 passed in 166.59s (0:02:46) ===================
